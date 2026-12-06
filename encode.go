@@ -309,6 +309,10 @@ func (e *Encoder) SaveVideoContext(
 		return "", "", ErrInvalidOutput
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	cmdStr, cmd := e.getVideoHandle(ctx, input, output, title)
 	stderr := newTailBuffer(defaultStderrTail)
 
@@ -471,6 +475,8 @@ func (s *streamResult) Read(data []byte) (int, error) {
 
 func (s *streamResult) Close() error {
 	s.closeOnce.Do(func() {
+		defer s.cmdCancel()
+
 		_ = s.out.Close()
 
 		select {
@@ -486,7 +492,7 @@ func (s *streamResult) Close() error {
 		s.cmdCancel()
 
 		waitErr := <-s.done
-		if waitErr != nil && !isIgnorableWaitErr(waitErr) {
+		if waitErr != nil && !isIgnorableWaitErr(waitErr) && !isCanceledSignalErr(waitErr) {
 			s.closeErr = withStderr("run failed", waitErr, s.stderr.String())
 		}
 	})
@@ -555,6 +561,12 @@ func isIgnorableWaitErr(err error) bool {
 
 	// Windows can report this when canceling a command that already exited.
 	return strings.Contains(err.Error(), "TerminateProcess: Access is denied")
+}
+
+func isCanceledSignalErr(err error) bool {
+	var exitErr *exec.ExitError
+
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == -1
 }
 
 func isRTSP(input string) bool {
