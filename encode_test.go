@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -176,7 +177,13 @@ func TestGetNilConfig(t *testing.T) {
 func TestGetVideoEarlyCloseNoError(t *testing.T) {
 	t.Parallel()
 
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper requires POSIX sh")
+	}
+
 	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg.sh")
+
+	//nolint:gosec // test helper script must be executable.
 	err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nprintf 'chunk'\nexec sleep 30\n"), 0o700)
 	require.NoError(t, err)
 
