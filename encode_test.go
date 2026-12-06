@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -169,6 +172,45 @@ func TestGetNilConfig(t *testing.T) {
 	config := ffmpeg.Get(nil).Config()
 	require.Equal(t, ffmpeg.DefaultFFmpegPath, config.FFMPEG)
 	require.Equal(t, ffmpeg.DefaultFrameRate, config.Rate)
+}
+
+func TestGetVideoEarlyCloseNoError(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper requires POSIX sh")
+	}
+
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg.sh")
+
+	//nolint:gosec // test helper script must be executable.
+	err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nprintf 'chunk'\nexec sleep 30\n"), 0o700)
+	require.NoError(t, err)
+
+	encode := ffmpeg.Get(&ffmpeg.Config{FFMPEG: fakeFFmpeg})
+
+	_, stream, err := encode.GetVideoContext(context.Background(), "INPUT", "TITLE")
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+
+	buf := make([]byte, 5)
+	_, err = io.ReadFull(stream, buf)
+	require.NoError(t, err)
+	require.Equal(t, "chunk", string(buf))
+
+	// Closing early cancels the subprocess; Close should succeed rather than report signal: killed.
+	require.NoError(t, stream.Close())
+	require.NoError(t, stream.Close())
+}
+
+func TestSaveVideoContextNilContext(t *testing.T) {
+	t.Parallel()
+
+	encode := ffmpeg.Get(&ffmpeg.Config{FFMPEG: echoCommand})
+	//nolint:staticcheck // intentionally testing nil context handling to match GetVideoContext.
+	_, out, err := encode.SaveVideoContext(nil, "INPUT", "/tmp/golift-ffmpeg-nil-ctx.mov", "TITLE")
+	require.NoError(t, err)
+	require.Contains(t, out, "-metadata title=TITLE")
 }
 
 func TestValues(t *testing.T) {

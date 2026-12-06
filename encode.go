@@ -12,9 +12,11 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -257,15 +259,10 @@ func (e *Encoder) GetVideoContext(ctx context.Context, input, title string) (str
 		return cmdStr, nil, withStderr("run failed", err, stderr.String())
 	}
 
-	done := make(chan error, 1)
-
-	go func() {
-		done <- cmd.Wait()
-	}()
-
 	return cmdStr, &streamResult{
 		out:       stdoutpipe,
-		done:      done,
+		cmd:       cmd,
+		parentErr: ctx.Err,
 		cmdCancel: cmdCancel,
 		stderr:    stderr,
 	}, nil
@@ -297,7 +294,7 @@ func (e *Encoder) SaveVideo(input, output, title string) (cmdStr, outputStr stri
 // Returns command used for diagnostics, command output and error or nil.
 // Use the context to add a timeout value (max run duration) to the ffmpeg command.
 //
-//nolint:nonamedreturns // the names help readability.
+//nolint:contextcheck,nonamedreturns // caller-provided context is accepted; names help readability.
 func (e *Encoder) SaveVideoContext(
 	ctx context.Context, input, output, title string,
 ) (cmdStr, outputStr string, err error) {
@@ -307,6 +304,10 @@ func (e *Encoder) SaveVideoContext(
 
 	if output == "" || output == "-" {
 		return "", "", ErrInvalidOutput
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	cmdStr, cmd := e.getVideoHandle(ctx, input, output, title)
@@ -445,9 +446,11 @@ func (e *Encoder) getVideoHandle(ctx context.Context, input, output, title strin
 // streamResult is our custom io.ReadCloser that also cleans up the command and context.
 type streamResult struct {
 	out       io.ReadCloser
-	done      <-chan error
+	cmd       *exec.Cmd
+	parentErr func() error
 	cmdCancel context.CancelFunc
 	stderr    *tailBuffer
+	eof       atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -459,34 +462,29 @@ func (s *streamResult) Read(data []byte) (int, error) {
 	}
 
 	if errors.Is(err, io.EOF) {
+		s.eof.Store(true)
+
 		return bytesRead, io.EOF
 	}
 
-	if err != nil {
-		return bytesRead, fmt.Errorf("read stream: %w", err)
-	}
-
-	return bytesRead, nil
+	return bytesRead, fmt.Errorf("read stream: %w", err)
 }
 
 func (s *streamResult) Close() error {
 	s.closeOnce.Do(func() {
-		_ = s.out.Close()
+		defer s.cmdCancel()
 
-		select {
-		case waitErr := <-s.done:
-			if waitErr != nil && !isIgnorableWaitErr(waitErr) {
-				s.closeErr = withStderr("run failed", waitErr, s.stderr.String())
-			}
-
-			return
-		default:
+		canceledByClose := !s.eof.Load()
+		if canceledByClose {
+			s.cmdCancel()
 		}
 
-		s.cmdCancel()
+		_ = s.out.Close()
 
-		waitErr := <-s.done
-		if waitErr != nil && !isIgnorableWaitErr(waitErr) {
+		waitErr := s.cmd.Wait()
+		expectedCloseCancel := canceledByClose && s.parentErr() == nil && isCanceledProcessErr(waitErr)
+
+		if waitErr != nil && !isIgnorableWaitErr(waitErr) && !expectedCloseCancel {
 			s.closeErr = withStderr("run failed", waitErr, s.stderr.String())
 		}
 	})
@@ -555,6 +553,16 @@ func isIgnorableWaitErr(err error) bool {
 
 	// Windows can report this when canceling a command that already exited.
 	return strings.Contains(err.Error(), "TerminateProcess: Access is denied")
+}
+
+func isCanceledProcessErr(err error) bool {
+	var exitErr *exec.ExitError
+
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+
+	return exitErr.ExitCode() == -1 || (runtime.GOOS == "windows" && exitErr.ExitCode() == 1)
 }
 
 func isRTSP(input string) bool {
