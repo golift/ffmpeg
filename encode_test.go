@@ -6,17 +6,23 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golift.io/ffmpeg"
 )
 
-const echoCommand = "echo"
+const (
+	echoCommand = "echo"
+	windowsOS   = "windows"
+)
 
 func TestFixValues(t *testing.T) {
 	t.Parallel()
@@ -177,30 +183,73 @@ func TestGetNilConfig(t *testing.T) {
 func TestGetVideoEarlyCloseNoError(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script helper requires POSIX sh")
-	}
-
-	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg.sh")
-
-	//nolint:gosec // test helper script must be executable.
-	err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nprintf 'chunk'\nexec sleep 30\n"), 0o700)
-	require.NoError(t, err)
-
-	encode := ffmpeg.Get(&ffmpeg.Config{FFMPEG: fakeFFmpeg})
-
-	_, stream, err := encode.GetVideoContext(context.Background(), "INPUT", "TITLE")
-	require.NoError(t, err)
-	require.NotNil(t, stream)
-
-	buf := make([]byte, 5)
-	_, err = io.ReadFull(stream, buf)
-	require.NoError(t, err)
-	require.Equal(t, "chunk", string(buf))
+	stream := startFakeFFmpeg(t, "sleep")
+	readChunk(t, stream)
 
 	// Closing early cancels the subprocess; Close should succeed rather than report signal: killed.
+	started := time.Now()
+
 	require.NoError(t, stream.Close())
+	require.Less(t, time.Since(started), 5*time.Second)
 	require.NoError(t, stream.Close())
+}
+
+func TestCloseReportsExitBeforeClose(t *testing.T) {
+	t.Parallel()
+
+	// The process exits before Close, and the caller has not seen EOF.
+	// That failure must not be reported as a successful cancel.
+	stream := startFakeFFmpeg(t, "exit1")
+	readChunk(t, stream)
+	waitUntilFakeExited(t, stream)
+
+	err := stream.Close()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "exit status 1")
+}
+
+func TestCloseReportsSignalBeforeClose(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == windowsOS {
+		t.Skip("POSIX signal death is covered by the non-zero exit test on Windows")
+	}
+
+	stream := startFakeFFmpeg(t, "sigterm")
+	readChunk(t, stream)
+	waitUntilFakeExited(t, stream)
+
+	err := stream.Close()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "signal: terminated")
+}
+
+func TestCloseReportsExitAfterEOF(t *testing.T) {
+	t.Parallel()
+
+	stream := startFakeFFmpeg(t, "exit1")
+	_, err := io.ReadAll(stream)
+	require.NoError(t, err)
+
+	err = stream.Close()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "exit status 1")
+}
+
+func TestCloseReportsParentCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := startFakeFFmpegContext(ctx, t, "sleep")
+	readChunk(t, stream)
+	cancel()
+
+	started := time.Now()
+	err := stream.Close()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "run failed")
+
+	require.Less(t, time.Since(started), 5*time.Second)
 }
 
 func TestSaveVideoContextNilContext(t *testing.T) {
@@ -228,6 +277,120 @@ func TestValues(t *testing.T) {
 	check.Equal(ffmpeg.DefaultCaptureSize, config.Size)
 	check.Equal(ffmpeg.DefaultProfile, config.Prof)
 	check.Equal(ffmpeg.DefaultLevel, config.Level)
+}
+
+// fakeProc is a stand-in ffmpeg. Its ready file appears once the child has
+// published its pid, which is after it has written "chunk" and before it exits.
+type fakeProc struct {
+	io.ReadCloser
+
+	ready string
+}
+
+func startFakeFFmpeg(t *testing.T, mode string) *fakeProc {
+	t.Helper()
+
+	return startFakeFFmpegContext(t.Context(), t, mode)
+}
+
+func startFakeFFmpegContext(ctx context.Context, t *testing.T, mode string) *fakeProc {
+	t.Helper()
+
+	ready := filepath.Join(t.TempDir(), "ready")
+	encode := ffmpeg.Get(&ffmpeg.Config{FFMPEG: fakeFFmpegBin(ctx, t)})
+	_, stream, err := encode.GetVideoContext(ctx, mode+"|"+ready, "TITLE")
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+	t.Cleanup(func() { _ = stream.Close() })
+
+	return &fakeProc{ReadCloser: stream, ready: ready}
+}
+
+func readChunk(t *testing.T, stream io.Reader) {
+	t.Helper()
+
+	buf := make([]byte, len("chunk"))
+	_, err := io.ReadFull(stream, buf)
+	require.NoError(t, err)
+	require.Equal(t, "chunk", string(buf))
+}
+
+func waitUntilFakeExited(t *testing.T, proc *fakeProc) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	var pid int
+
+	for pid == 0 && time.Now().Before(deadline) {
+		data, err := os.ReadFile(proc.ready)
+		if err != nil {
+			time.Sleep(10 * time.Millisecond)
+
+			continue
+		}
+
+		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		require.NoError(t, err)
+	}
+
+	require.NotZero(t, pid)
+
+	for time.Now().Before(deadline) {
+		if !processAlive(t.Context(), pid) {
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatalf("pid %d still running", pid)
+}
+
+func processAlive(ctx context.Context, pid int) bool {
+	if runtime.GOOS == windowsOS {
+		//nolint:gosec // pid is the fake ffmpeg child, not caller input.
+		out, err := exec.CommandContext(ctx, "tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/NH").Output()
+		if err != nil {
+			return false
+		}
+
+		return strings.Contains(string(out), strconv.Itoa(pid))
+	}
+
+	//nolint:gosec // pid is the fake ffmpeg child, not caller input.
+	out, err := exec.CommandContext(ctx, "ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return false
+	}
+
+	state := strings.TrimSpace(string(out))
+
+	// Z is a zombie: exited, not yet waited on. Anything else is still running.
+	return state != "" && !strings.HasPrefix(state, "Z")
+}
+
+func fakeFFmpegBin(ctx context.Context, t *testing.T) string {
+	t.Helper()
+
+	bin := filepath.Join(t.TempDir(), "fakeffmpeg")
+	if runtime.GOOS == windowsOS {
+		bin += ".exe"
+	}
+
+	//nolint:gosec // builds the in-repo test double; arguments are not caller input.
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", bin, "./internal/fakeffmpeg")
+	root, err := os.Getwd()
+	require.NoError(t, err)
+
+	cmd.Dir = root
+
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	return bin
 }
 
 /* GoDoc Code Examples */
