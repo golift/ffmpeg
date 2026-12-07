@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,6 +239,21 @@ func (e *Encoder) GetVideoContext(ctx context.Context, input, title string) (str
 
 	cmdCtx, cmdCancel := context.WithCancel(ctx)
 	cmdStr, cmd := e.getVideoHandle(cmdCtx, input, "-", title)
+	// A nil error from Kill means the process was still running. Close uses
+	// that to ignore the status from its own cancel.
+	killed := &atomic.Bool{}
+
+	if cancel := cmd.Cancel; cancel != nil {
+		cmd.Cancel = func() error {
+			err := cancel()
+			if err == nil {
+				killed.Store(true)
+			}
+
+			return err
+		}
+	}
+
 	stderr := newTailBuffer(defaultStderrTail)
 	cmd.Stderr = stderr
 
@@ -265,6 +279,7 @@ func (e *Encoder) GetVideoContext(ctx context.Context, input, title string) (str
 		parentErr: ctx.Err,
 		cmdCancel: cmdCancel,
 		stderr:    stderr,
+		killed:    killed,
 	}, nil
 }
 
@@ -450,6 +465,7 @@ type streamResult struct {
 	parentErr func() error
 	cmdCancel context.CancelFunc
 	stderr    *tailBuffer
+	killed    *atomic.Bool
 	eof       atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -474,22 +490,29 @@ func (s *streamResult) Close() error {
 	s.closeOnce.Do(func() {
 		defer s.cmdCancel()
 
-		canceledByClose := !s.eof.Load()
-		if canceledByClose {
+		// EOF means ffmpeg already finished. Otherwise this Close stops it.
+		if !s.eof.Load() {
 			s.cmdCancel()
 		}
 
 		_ = s.out.Close()
 
 		waitErr := s.cmd.Wait()
-		expectedCloseCancel := canceledByClose && s.parentErr() == nil && isCanceledProcessErr(waitErr)
-
-		if waitErr != nil && !isIgnorableWaitErr(waitErr) && !expectedCloseCancel {
+		if waitErr != nil && !isIgnorableWaitErr(waitErr) && !s.suppressCloseErr(waitErr) {
 			s.closeErr = withStderr("run failed", waitErr, s.stderr.String())
 		}
 	})
 
 	return s.closeErr
+}
+
+// suppressCloseErr reports whether waitErr is the kill this Close started.
+// A parent timeout or cancel is still returned. So is a crash or a non-zero
+// exit that happened before Close: Kill succeeds against a Unix zombie and
+// does not change that status, and Windows TerminateProcess fails once the
+// process has already exited.
+func (s *streamResult) suppressCloseErr(waitErr error) bool {
+	return s.parentErr() == nil && s.killed.Load() && isOurKillErr(waitErr)
 }
 
 type tailBuffer struct {
@@ -553,16 +576,6 @@ func isIgnorableWaitErr(err error) bool {
 
 	// Windows can report this when canceling a command that already exited.
 	return strings.Contains(err.Error(), "TerminateProcess: Access is denied")
-}
-
-func isCanceledProcessErr(err error) bool {
-	var exitErr *exec.ExitError
-
-	if !errors.As(err, &exitErr) {
-		return false
-	}
-
-	return exitErr.ExitCode() == -1 || (runtime.GOOS == "windows" && exitErr.ExitCode() == 1)
 }
 
 func isRTSP(input string) bool {
