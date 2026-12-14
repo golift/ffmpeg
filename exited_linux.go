@@ -17,11 +17,12 @@ func processExited(pid int) bool {
 			return false
 		}
 
-		// A missing /proc means this check cannot see the process. A missing
-		// stat entry while /proc is mounted means the pid is already gone.
-		_, statErr := os.Stat("/proc")
+		// /proc/self/stat exists only when procfs is mounted. An empty /proc
+		// directory does not, so a missing child entry there is not proof
+		// the process has exited.
+		_, selfErr := os.Stat("/proc/self/stat")
 
-		return statErr == nil
+		return selfErr == nil
 	}
 
 	// comm is wrapped in parentheses and may itself contain ')'.
