@@ -224,6 +224,22 @@ func TestCloseReportsSignalBeforeClose(t *testing.T) {
 	require.ErrorContains(t, err, "signal: terminated")
 }
 
+func TestCloseReportsKillBeforeClose(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == windowsOS {
+		t.Skip("Windows terminate status is covered by the non-zero exit test")
+	}
+
+	stream := startFakeFFmpeg(t, "sigkill")
+	readChunk(t, stream)
+	waitUntilFakeExited(t, stream)
+
+	err := stream.Close()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "signal: killed")
+}
+
 func TestCloseReportsExitAfterEOF(t *testing.T) {
 	t.Parallel()
 

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -239,12 +240,16 @@ func (e *Encoder) GetVideoContext(ctx context.Context, input, title string) (str
 
 	cmdCtx, cmdCancel := context.WithCancel(ctx)
 	cmdStr, cmd := e.getVideoHandle(cmdCtx, input, "-", title)
-	// A nil error from Kill means the process was still running. Close uses
-	// that to ignore the status from its own cancel.
+	// killed is set only when this cancel stops a process that was still running.
+	// An already-exited process is not marked, so Close returns its real status.
 	killed := &atomic.Bool{}
 
 	if cancel := cmd.Cancel; cancel != nil {
 		cmd.Cancel = func() error {
+			if cmd.Process != nil && processExited(cmd.Process.Pid) {
+				return os.ErrProcessDone
+			}
+
 			err := cancel()
 			if err == nil {
 				killed.Store(true)
@@ -507,10 +512,8 @@ func (s *streamResult) Close() error {
 }
 
 // suppressCloseErr reports whether waitErr is the kill this Close started.
-// A parent timeout or cancel is still returned. So is a crash or a non-zero
-// exit that happened before Close: Kill succeeds against a Unix zombie and
-// does not change that status, and Windows TerminateProcess fails once the
-// process has already exited.
+// A parent timeout or cancel is still returned. So is a crash, signal, or
+// non-zero exit that happened before Close.
 func (s *streamResult) suppressCloseErr(waitErr error) bool {
 	return s.parentErr() == nil && s.killed.Load() && isOurKillErr(waitErr)
 }

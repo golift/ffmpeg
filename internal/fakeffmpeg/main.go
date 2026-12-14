@@ -4,6 +4,7 @@
 //	sleep          write "chunk" and stay running
 //	exit1|<path>   write "chunk", publish the pid to path, and exit 1
 //	sigterm|<path> write "chunk", publish the pid to path, and die from SIGTERM
+//	sigkill|<path> write "chunk", publish the pid to path, and die from SIGKILL
 package main
 
 import (
@@ -20,6 +21,7 @@ const (
 	modeSleep = "sleep"
 	modeExit1 = "exit1"
 	modeTerm  = "sigterm"
+	modeKill  = "sigkill"
 	windowsOS = "windows"
 	holdTime  = 30 * time.Second
 	readyPerm = 0o600
@@ -42,6 +44,8 @@ func main() {
 		os.Exit(1)
 	case modeTerm:
 		stopWithSignal()
+	case modeKill:
+		stopWithKill()
 	default:
 		time.Sleep(holdTime)
 	}
@@ -62,9 +66,18 @@ func modeFromArgs(args []string) (string, string) {
 }
 
 func writeReady(path string) {
-	// The path is chosen by the test and passed in as the ffmpeg input.
-	//nolint:gosec // G304: test-supplied path, not an external user path.
-	err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), readyPerm)
+	// Create the temp file, write the pid, and rename it into place. Publishing
+	// path directly lets a reader observe the empty file between create and write.
+	tmp := path + ".tmp"
+
+	//nolint:gosec // G304: path is the test-supplied ready file.
+	err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), readyPerm)
+	if err != nil {
+		os.Exit(1)
+	}
+
+	//nolint:gosec // G304: path is the test-supplied ready file.
+	err = os.Rename(tmp, path)
 	if err != nil {
 		os.Exit(1)
 	}
@@ -81,6 +94,21 @@ func stopWithSignal() {
 	}
 
 	err = proc.Signal(syscall.SIGTERM)
+	if err != nil {
+		os.Exit(1)
+	}
+
+	time.Sleep(holdTime)
+	os.Exit(1)
+}
+
+func stopWithKill() {
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		os.Exit(1)
+	}
+
+	err = proc.Signal(os.Kill)
 	if err != nil {
 		os.Exit(1)
 	}
