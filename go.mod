@@ -2,7 +2,7 @@ module golift.io/ffmpeg
 
 go 1.25.7
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require github.com/stretchr/testify v1.12.1
 
