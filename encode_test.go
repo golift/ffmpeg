@@ -16,7 +16,10 @@ import (
 	"golift.io/ffmpeg"
 )
 
-const echoCommand = "echo"
+const (
+	echoCommand = "echo"
+	windowsOS   = "windows"
+)
 
 func TestFixValues(t *testing.T) {
 	t.Parallel()
@@ -177,7 +180,7 @@ func TestGetNilConfig(t *testing.T) {
 func TestGetVideoEarlyCloseNoError(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windowsOS {
 		t.Skip("shell script helper requires POSIX sh")
 	}
 
@@ -206,7 +209,7 @@ func TestGetVideoEarlyCloseNoError(t *testing.T) {
 func TestGetVideoRepeatedClosePreservesError(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windowsOS {
 		t.Skip("shell script helper requires POSIX sh")
 	}
 
@@ -236,7 +239,7 @@ func TestGetVideoRepeatedClosePreservesError(t *testing.T) {
 func TestGetVideoContextCanceledReportsTimeout(t *testing.T) {
 	t.Parallel()
 
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == windowsOS {
 		t.Skip("shell script helper requires POSIX sh")
 	}
 
