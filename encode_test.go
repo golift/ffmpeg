@@ -203,6 +203,66 @@ func TestGetVideoEarlyCloseNoError(t *testing.T) {
 	require.NoError(t, stream.Close())
 }
 
+func TestGetVideoRepeatedClosePreservesError(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper requires POSIX sh")
+	}
+
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fail-ffmpeg.sh")
+
+	//nolint:gosec // test helper script must be executable.
+	err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\necho 'boom' >&2\nexit 1\n"), 0o700)
+	require.NoError(t, err)
+
+	encode := ffmpeg.Get(&ffmpeg.Config{FFMPEG: fakeFFmpeg})
+
+	_, stream, err := encode.GetVideo("INPUT", "TITLE")
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+
+	_, err = io.ReadAll(stream)
+	require.NoError(t, err)
+
+	firstErr := stream.Close()
+	require.Error(t, firstErr)
+	require.Contains(t, firstErr.Error(), "boom")
+
+	secondErr := stream.Close()
+	require.EqualError(t, secondErr, firstErr.Error())
+}
+
+func TestGetVideoContextCanceledReportsTimeout(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper requires POSIX sh")
+	}
+
+	fakeFFmpeg := filepath.Join(t.TempDir(), "slow-ffmpeg.sh")
+
+	//nolint:gosec // test helper script must be executable.
+	err := os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700)
+	require.NoError(t, err)
+
+	encode := ffmpeg.Get(&ffmpeg.Config{FFMPEG: fakeFFmpeg})
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	_, stream, err := encode.GetVideoContext(ctx, "INPUT", "TITLE")
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+
+	cancel()
+
+	_, _ = io.ReadAll(stream)
+
+	closeErr := stream.Close()
+	require.Error(t, closeErr)
+	require.Contains(t, closeErr.Error(), "ffmpeg command canceled")
+}
+
 func TestSaveVideoContextNilContext(t *testing.T) {
 	t.Parallel()
 
