@@ -320,7 +320,7 @@ func (e *Encoder) SaveVideoContext(
 
 	err = cmd.Run()
 	if err != nil {
-		return cmdStr, stdout.String(), runError(ctx, "subcommand failed", err, stderr.String())
+		return cmdStr, stdout.String(), runError(ctx.Err(), "subcommand failed", err, stderr.String())
 	}
 
 	return cmdStr, stdout.String(), nil
@@ -485,7 +485,7 @@ func (s *streamResult) Close() error {
 		expectedCloseCancel := canceledByClose && s.parentErr() == nil && isCanceledProcessErr(waitErr)
 
 		if waitErr != nil && !isIgnorableWaitErr(waitErr) && !expectedCloseCancel {
-			s.closeErr = withStderr("run failed", waitErr, s.stderr.String())
+			s.closeErr = runError(s.parentErr(), "run failed", waitErr, s.stderr.String())
 		}
 	})
 
@@ -534,12 +534,12 @@ func withStderr(prefix string, err error, stderr string) error {
 	return fmt.Errorf("%s: %w: %s", prefix, err, stderr)
 }
 
-func runError(ctx context.Context, prefix string, err error, stderr string) error {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+func runError(ctxErr error, prefix string, err error, stderr string) error {
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
 		return withStderr(prefix+": ffmpeg command timed out", err, stderr)
 	}
 
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if errors.Is(ctxErr, context.Canceled) {
 		return withStderr(prefix+": ffmpeg command canceled", err, stderr)
 	}
 
@@ -593,19 +593,18 @@ type cancelReadCloser struct {
 
 	cancel    context.CancelFunc
 	closeOnce sync.Once
+	closeErr  error
 }
 
 func (c *cancelReadCloser) Close() error {
-	var err error
-
 	c.closeOnce.Do(func() {
-		err = c.ReadCloser.Close()
+		err := c.ReadCloser.Close()
 		c.cancel()
+
+		if err != nil {
+			c.closeErr = fmt.Errorf("close stream: %w", err)
+		}
 	})
 
-	if err != nil {
-		return fmt.Errorf("close stream: %w", err)
-	}
-
-	return nil
+	return c.closeErr
 }
